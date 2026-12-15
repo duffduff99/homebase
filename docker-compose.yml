@@ -1,0 +1,29 @@
+services:
+  homebase:
+    build: .
+    image: homebase:latest
+    container_name: homebase
+    restart: unless-stopped
+    environment:
+      # Used once, on first start, to set the admin password. Change it later in Admin › Settings.
+      ADMIN_PASSWORD: ${HOMEBASE_ADMIN_PASSWORD:?Set HOMEBASE_ADMIN_PASSWORD in .env}
+      # Set to "true" for one start to reset a forgotten password to ADMIN_PASSWORD, then remove it.
+      # RESET_ADMIN_PASSWORD: "true"
+      # Only if you browse Homebase over plain http (not through your HTTPS Nginx):
+      # COOKIE_SECURE: "false"
+      # MAX_UPLOAD_MB: "100"
+    volumes:
+      - homebase-data:/data
+    ports:
+      # Remove this if Nginx reaches the container over a shared Docker network instead.
+      - "3000:3000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  homebase-data:
