@@ -1,0 +1,21 @@
+# Example Nginx site for Homebase. Adjust server_name, certificates and the upstream address.
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name homebase.example.lan;
+
+    ssl_certificate     /etc/nginx/certs/homebase.crt;
+    ssl_certificate_key /etc/nginx/certs/homebase.key;
+
+    # Must be at least MAX_UPLOAD_MB (default 100 MB) or artifact uploads fail with 413.
+    client_max_body_size 100m;
+
+    location / {
+        proxy_pass http://homebase:3000;   # or http://127.0.0.1:3000 if Nginx runs on the host
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_request_buffering off;
+    }
+}
