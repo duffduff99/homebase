@@ -4,6 +4,8 @@ services:
     image: homebase:latest
     container_name: homebase
     restart: unless-stopped
+    # Matches the uid/gid that SMB automounts are mounted as (uid=1000,gid=1000).
+    user: "1000:1000"
     environment:
       # Used once, on first start, to set the admin password. Change it later in Admin › Settings.
       ADMIN_PASSWORD: ${HOMEBASE_ADMIN_PASSWORD:?Set HOMEBASE_ADMIN_PASSWORD in .env}
@@ -13,7 +15,16 @@ services:
       # COOKIE_SECURE: "false"
       # MAX_UPLOAD_MB: "100"
     volumes:
-      - homebase-data:/data
+      # /data on an SMB share that the host automounts (see "Storing data on a network share"
+      # in the README). rslave lets the share appear in the running container when the host
+      # mounts it, including after an idle unmount.
+      - type: bind
+        source: ${HOMEBASE_DATA_PATH:-/mnt/homebase/data}
+        target: /data
+        bind:
+          propagation: rslave
+      # For local storage instead, remove the bind mount above and use a named volume:
+      # - homebase-data:/data
     ports:
       # Remove this if Nginx reaches the container over a shared Docker network instead.
       - "3000:3000"
@@ -25,5 +36,6 @@ services:
     cap_drop:
       - ALL
 
-volumes:
-  homebase-data:
+# Needed only with the named-volume option above.
+# volumes:
+#   homebase-data:

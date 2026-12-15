@@ -20,6 +20,11 @@ Dark and light themes follow the device setting, with a toggle in the top bar.
 
 Requires Docker with Compose.
 
+1. Make the data folder. By default `docker-compose.yml` bind-mounts `/mnt/homebase/data` from the host,
+   which is meant to be an SMB automount (see [Storing data on a network share](#storing-data-on-a-network-share)).
+   For local storage, use the named-volume lines in `docker-compose.yml` instead.
+2. Start it:
+
 ```bash
 git clone <this repo> homebase
 cd homebase
@@ -40,7 +45,7 @@ git pull
 docker compose up -d --build
 ```
 
-Your content lives in the `homebase-data` Docker volume and isn't touched by rebuilds.
+Your content lives in the data folder (or volume) and isn't touched by rebuilds.
 
 ## Behind Nginx
 
@@ -67,16 +72,43 @@ Installing as an app (PWA) also requires HTTPS with a certificate your devices t
 ## Backups and restore
 
 - Admin › Settings › **Download ZIP** gives you everything: settings, apps, icons, the library and earlier versions.
-- To restore, stop the container, then copy the zip's `homebase/` contents into the volume:
+- If `/data` is on a NAS share, the NAS's own snapshots and backups cover Homebase too.
+- To restore, stop the container, unzip, and copy the zip's `homebase/` folder contents into the data folder:
 
   ```bash
   docker compose down
-  docker run --rm -v homebase_homebase-data:/data -v "$PWD":/backup alpine \
-    sh -c 'cd /tmp && unzip -o /backup/homebase-backup-YYYY-MM-DD.zip && cp -a homebase/. /data/ && chown -R 1000:1000 /data'
+  unzip homebase-backup-YYYY-MM-DD.zip -d /tmp/hb-restore
+  cp -a /tmp/hb-restore/homebase/. /mnt/homebase/data/
   docker compose up -d
   ```
 
-  The volume name is `<folder>_homebase-data`; `docker volume ls` shows it.
+  With a named volume instead, copy into it with a throwaway container
+  (`docker run --rm -v <volume>:/data -v /tmp/hb-restore:/r alpine cp -a /r/homebase/. /data/`), then `chown -R 1000:1000` the files.
+
+## Storing data on a network share
+
+Homebase works with `/data` on an SMB/CIFS share that the host mounts and the container bind-mounts.
+The default `docker-compose.yml` is set up for a share automounted by systemd at `/mnt/homebase/data`:
+
+- **Bind mount with `propagation: rslave`**, so the share shows up inside the running container when the
+  host mounts it, including after an automount idle timeout.
+- **Runs as uid/gid 1000** (`user: "1000:1000"`). Mount the share with `uid=1000,gid=1000` so files are writable.
+- **Uses no symlinks, hard links, file locks, `chmod` or file watching.** Updates are written to a temp file and
+  renamed into place, which SMB supports.
+- **Rejects uploads that SMB can't store**: names containing `< > : " | ? *`, ending in a dot or space,
+  reserved names such as `aux` or `con`, and files that differ only in upper/lower case (many NAS shares are
+  case-insensitive). The upload fails with a message saying which file to rename.
+- **Fails loudly when the share is missing.** At startup Homebase checks that it can write to `/data`. If it
+  can't (for example, the host folder is the empty, immutable mount point because the share isn't mounted),
+  it logs `Startup failed: Can't write to the data folder /data (EPERM) …`, waits 15 seconds, and exits, so the
+  restart policy retries slowly instead of looping. It never quietly creates a fresh, empty site.
+- **Health check covers the share.** `/healthz` checks a marker file (`/data/.homebase`), so Docker marks the
+  container unhealthy if the share goes away while it's running. The check runs every 30 seconds, which keeps an
+  automounted share from idling out while Homebase is up.
+- If the share drops while Homebase is running, pages show an error (after the mount's timeout) until the share
+  is back. Then everything works again without a restart.
+
+The share's credentials stay on the host; the container never sees them.
 
 ## Writing artifacts
 
@@ -103,7 +135,7 @@ What it does to stay out of the way of the rest of your network:
 - **No outbound calls** except those status checks. No analytics, no CDNs.
 - **Uploads**: zip paths are checked so nothing can be written outside the artifact's folder. Uploaded icons
   are served with a restrictive CSP.
-- **Container**: runs as a non-root user with a read-only filesystem, no capabilities, and `no-new-privileges`.
+- **Container**: runs as uid 1000 with a read-only filesystem, no capabilities, and `no-new-privileges`.
 
 Nothing pulls data from Home Assistant. If you add that later, use a dedicated non-admin Home Assistant user
 and read-only calls made from the server.

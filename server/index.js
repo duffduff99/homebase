@@ -68,7 +68,12 @@ export async function createApp(opts = {}) {
   const json = express.json({ limit: '5mb' });
 
   // ---------- public API ----------
-  app.get('/healthz', (req, res) => res.type('text').send('ok'));
+  // Also proves the data folder is reachable, so Docker marks the container unhealthy
+  // if a network share behind /data goes away.
+  app.get('/healthz', async (req, res) => {
+    try { await store.healthy(); res.type('text').send('ok'); }
+    catch (e) { res.status(503).type('text').send(`data folder unavailable: ${e.code || e.message}`); }
+  });
 
   app.get('/api/site', wrap(async (req, res) => {
     const admin = await auth.isAdmin(req);
@@ -397,6 +402,14 @@ export async function createApp(opts = {}) {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const { app } = await createApp();
+  let created;
+  try { created = await createApp(); }
+  catch (e) {
+    console.error(`[homebase] Startup failed: ${e.message}`);
+    // Wait before exiting so a restart policy doesn't spin while a share is down.
+    await new Promise((r) => setTimeout(r, 15_000));
+    process.exit(1);
+  }
+  const { app } = created;
   app.listen(config.port, () => console.log(`[homebase] Listening on :${config.port} (data: ${path.resolve(config.dataDir)})`));
 }

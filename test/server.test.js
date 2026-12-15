@@ -170,3 +170,34 @@ test('export streams a zip', async () => {
   const anon = await fetch(`${base}/api/admin/export`);
   assert.equal(anon.status, 401);
 });
+
+test('zip names that network shares can’t store are rejected with a clear message', async () => {
+  const item = await call('/api/admin/items', { method: 'POST', body: { title: 'Portable' } });
+  const id = item.data.id;
+  for (const [files, msg] of [
+    [{ 'index.html': strToU8('<p>a</p>'), 'notes:v2.txt': strToU8('x') }, /character/],
+    [{ 'index.html': strToU8('<p>a</p>'), 'aux.js': strToU8('x') }, /reserved/],
+    [{ 'index.html': strToU8('<p>a</p>'), 'img/Cat.png': strToU8('x'), 'img/cat.png': strToU8('y') }, /upper\/lower case/],
+  ]) {
+    const r = await call(`/api/admin/items/${id}/upload?filename=p.zip`, { method: 'PUT', raw: zipSync(files) });
+    assert.equal(r.res.status, 400);
+    assert.match(r.data.error, msg);
+  }
+});
+
+test('health check reports the data folder', async () => {
+  const ok = await call('/healthz', { auth: false });
+  assert.equal(ok.res.status, 200);
+  await fs.rm(path.join(dataDir, '.homebase'));
+  const bad = await call('/healthz', { auth: false });
+  assert.equal(bad.res.status, 503);
+  await fs.writeFile(path.join(dataDir, '.homebase'), 'x');
+});
+
+test('startup explains an unwritable data folder', async () => {
+  const { Store } = await import('../server/store.js');
+  const blocker = path.join(dataDir, 'not-a-dir');
+  await fs.writeFile(blocker, 'x');
+  const store = new Store(path.join(blocker, 'data'));
+  await assert.rejects(store.init(), (e) => e.code === 'DATA_DIR_UNWRITABLE' && /share is mounted/.test(e.message));
+});

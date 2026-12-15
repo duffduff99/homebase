@@ -21,6 +21,7 @@ const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const FOLDER_META = '_folder.json';
 const ITEM_META = '_item.json';
 const KEEP_VERSIONS = 5;
+const MARKER = '.homebase';
 const MAX_TEXT_PER_ITEM = 200_000;
 const MAX_ZIP_FILES = 5000;
 
@@ -56,7 +57,8 @@ export async function writeJson(file, data) {
 }
 
 async function exists(p) {
-  try { await fs.access(p); return true; } catch { return false; }
+  try { await fs.access(p); return true; }
+  catch (e) { if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return false; throw e; }
 }
 
 function stripHtml(html) {
@@ -91,6 +93,19 @@ function makeLock() {
   };
 }
 
+// Names that SMB shares (and Windows) can't store. Checked on upload so a zip fails with a
+// clear message instead of half-writing to a network share.
+const BAD_CHARS = /[<>:"|?*\x00-\x1f]/;
+const RESERVED_NAMES = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i;
+
+function checkPortableName(name) {
+  for (const seg of name.split('/')) {
+    if (BAD_CHARS.test(seg)) throw new HttpError(400, `“${name}” contains a character that network shares can’t store (< > : " | ? *).`);
+    if (/[. ]$/.test(seg)) throw new HttpError(400, `“${name}” ends with a dot or space, which network shares can’t store.`);
+    if (RESERVED_NAMES.test(seg)) throw new HttpError(400, `“${name}” uses a reserved name (${seg}). Rename it.`);
+  }
+}
+
 /** Turn an uploaded .html or .zip into a list of {name, data} plus the entry file. */
 export function unpackUpload(buffer, filename, maxBytes) {
   const lower = String(filename || '').toLowerCase();
@@ -123,9 +138,17 @@ export function unpackUpload(buffer, filename, maxBytes) {
     if (norm.startsWith('/') || norm.startsWith('..') || norm.includes('/../') || /^[a-zA-Z]:/.test(norm)) {
       throw new HttpError(400, `Unsafe path in zip: ${name}`);
     }
+    checkPortableName(norm);
     files.push({ name: norm, data: Buffer.from(data) });
   }
   if (!files.length) throw new HttpError(400, 'The zip is empty.');
+  // Many shares are case-insensitive, so Readme.md and README.md would overwrite each other.
+  const seen = new Map();
+  for (const f of files) {
+    const key = f.name.toLowerCase();
+    if (seen.has(key)) throw new HttpError(400, `“${seen.get(key)}” and “${f.name}” differ only in upper/lower case. Rename one.`);
+    seen.set(key, f.name);
+  }
   // If everything sits inside one top-level folder, lift it up a level.
   const roots = new Set(files.map((f) => f.name.split('/')[0]));
   if (roots.size === 1 && files.every((f) => f.name.includes('/'))) {
@@ -156,7 +179,34 @@ export class Store {
 
   onChange(fn) { this.listeners.add(fn); }
 
+  /** Throws a readable error if DATA_DIR can't be written (for example, a share that isn't mounted). */
+  async checkWritable() {
+    const probe = path.join(this.dataDir, `.write-test-${process.pid}`);
+    try {
+      await fs.mkdir(this.dataDir, { recursive: true });
+      await fs.writeFile(probe, 'ok');
+      await fs.rm(probe, { force: true });
+    } catch (e) {
+      const err = new Error(
+        `Can't write to the data folder ${this.dataDir} (${e.code || e.message}). ` +
+        'If it is a network share, check that the share is mounted on the host; ' +
+        'an unmounted, immutable mount folder gives EPERM.');
+      err.code = 'DATA_DIR_UNWRITABLE';
+      throw err;
+    }
+  }
+
+  /** Cheap check for the health endpoint: is the data folder there and readable right now? */
+  async healthy() {
+    await fs.access(path.join(this.dataDir, MARKER));
+    return true;
+  }
+
   async init() {
+    await this.checkWritable();
+    if (!(await exists(path.join(this.dataDir, MARKER)))) {
+      await fs.writeFile(path.join(this.dataDir, MARKER), 'This folder holds Homebase data. Don\'t delete this file.\n');
+    }
     await fs.mkdir(this.libDir, { recursive: true });
     await fs.mkdir(this.iconsDir, { recursive: true });
     if (!(await exists(this.appsFile))) await writeJson(this.appsFile, []);
@@ -191,6 +241,9 @@ export class Store {
   async reindex() {
     const byPath = new Map();
     const byId = new Map();
+    // Reuse extracted search text for items that haven't changed, so a change doesn't
+    // re-read every artifact (slow when /data is on a network share).
+    const previous = this.byId;
     const load = async (dir, relPath, parent) => {
       const node = {
         kind: 'folder', slug: path.basename(dir), path: relPath, dir, parent,
@@ -200,7 +253,8 @@ export class Store {
       node.meta.title ||= node.slug;
       byPath.set(relPath, node);
       let entries = [];
-      try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { /* empty */ }
+      try { entries = await fs.readdir(dir, { withFileTypes: true }); }
+      catch (e) { if (e.code !== 'ENOENT') throw e; }
       for (const e of entries) {
         if (!e.isDirectory() || !SLUG_RE.test(e.name)) continue;
         const childDir = path.join(dir, e.name);
@@ -209,7 +263,9 @@ export class Store {
           const meta = await readJson(path.join(childDir, ITEM_META), {});
           if (!meta.id) continue;
           const item = { kind: 'item', slug: e.name, path: childPath, dir: childDir, parent: node, meta, text: '' };
-          item.text = await this.extractText(item);
+          const prev = previous.get(meta.id);
+          item.text = prev && prev.meta.updatedAt === meta.updatedAt && prev.dir === childDir
+            ? prev.text : await this.extractText(item);
           node.items.push(item);
           byPath.set(childPath, item);
           byId.set(meta.id, item);
