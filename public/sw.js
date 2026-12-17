@@ -1,8 +1,8 @@
 // Homebase service worker: makes the site installable and keeps the shell and recently seen
 // pages available if the server is briefly unreachable. Bump VERSION when shell files change.
-const VERSION = 'hb-v1';
+const VERSION = 'hb-v2';
 const SHELL = [
-  '/', '/css/app.css', '/js/app.js', '/js/dom.js', '/js/admin.js', '/js/theme.js',
+  '/', '/css/app.css', '/js/app.js', '/js/dom.js', '/js/admin.js', '/js/edit.js', '/js/theme.js', '/js/looks.js', '/js/effects.js',
   '/fonts/inter-latin.woff2', '/manifest.webmanifest', '/icons-app/icon.svg', '/icons-app/icon-192.png',
 ];
 

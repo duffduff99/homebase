@@ -1,11 +1,49 @@
-import { h, icon, api, toast, debounce, encodePath, monogram, breadcrumbs } from './dom.js';
+import { h, icon, api, toast, debounce, encodePath, monogram, breadcrumbs, itemIcon } from './dom.js';
+import { currentLook, lookVars } from './looks.js';
+import { startSnow } from './effects.js';
 
 // Must match SANDBOX in server/index.js.
 const SANDBOX = 'allow-scripts allow-forms allow-popups allow-modals allow-downloads allow-pointer-lock';
 
 const main = document.getElementById('main');
-export const state = { site: null };
+export const state = { site: null, look: null, previewHoliday: null };
 let cleanup = null; // teardown for the current view
+let leaveGuard = null; // set by the page editor while it has unsaved changes
+let currentUrl = location.pathname + location.search;
+
+export function setLeaveGuard(fn) { leaveGuard = fn; }
+const mayLeave = () => !leaveGuard || leaveGuard();
+const editTools = () => import('./edit.js');
+const editCtx = () => ({ navigate, refreshSite, state, setLeaveGuard });
+
+// ---------- colors, holidays and effects ----------
+
+const LOOK_VARS = ['--accent', '--accent-text', '--on-accent', '--glow', '--bg'];
+let effect = { name: '', stop: null };
+
+/** Apply the site's colors, or today's holiday look, for the current light/dark mode. */
+export function applyLook() {
+  const look = currentLook(state.site?.theme || {}, new Date(), state.previewHoliday);
+  const root = document.documentElement;
+  const vars = { dark: lookVars(look.colors, 'dark'), light: lookVars(look.colors, 'light') };
+  for (const k of LOOK_VARS) root.style.removeProperty(k);
+  for (const [k, v] of Object.entries(vars[root.dataset.theme] || {})) root.style.setProperty(k, v);
+  if (look.holiday) root.dataset.holiday = look.holiday; else delete root.dataset.holiday;
+  state.look = look;
+  // Remembered so the next visit paints the right colors before the site settings arrive.
+  if (!state.previewHoliday) { try { localStorage.setItem('hb-look', JSON.stringify({ vars, holiday: look.holiday })); } catch { /* ignore */ } }
+  const want = look.effect || '';
+  if (want !== effect.name) {
+    effect.stop?.();
+    effect = { name: want, stop: want === 'snow' ? startSnow() : null };
+  }
+}
+
+/** Show a holiday's look in this tab only (null to stop). Used by Admin › Settings. */
+export function previewHoliday(key) {
+  state.previewHoliday = key || null;
+  applyLook();
+}
 
 // ---------- site chrome ----------
 
@@ -21,6 +59,7 @@ export async function refreshSite() {
   const adminLink = document.getElementById('admin-link');
   adminLink.classList.toggle('is-admin', !!s.admin);
   adminLink.setAttribute('aria-label', s.admin ? 'Admin' : 'Admin sign in');
+  applyLook();
   markCurrent();
 }
 
@@ -42,12 +81,14 @@ document.getElementById('theme-toggle').addEventListener('click', () => {
   document.documentElement.dataset.theme = next;
   try { localStorage.setItem('hb-theme', next); } catch { /* ignore */ }
   document.querySelector('meta[name=theme-color]').content = next === 'dark' ? '#0d121d' : '#eef1f6';
+  applyLook();
   window.dispatchEvent(new CustomEvent('hb-theme', { detail: next }));
 });
 
 // ---------- routing ----------
 
 export function navigate(url, { replace = false } = {}) {
+  if (!mayLeave()) return;
   if (replace) history.replaceState(null, '', url); else history.pushState(null, '', url);
   route();
 }
@@ -58,13 +99,17 @@ document.addEventListener('click', (e) => {
   if (!a || a.target || a.hasAttribute('download')) return;
   const url = new URL(a.href, location.href);
   if (url.origin !== location.origin) return;
-  if (/^\/(raw|api|icons|sdk|fonts)\//.test(url.pathname)) return;
+  if (/^\/(raw|api|icons|item-icons|sdk|fonts)\//.test(url.pathname)) return;
   e.preventDefault();
   if (url.pathname + url.search === location.pathname + location.search) return;
   navigate(url.pathname + url.search + url.hash);
 });
 
-window.addEventListener('popstate', route);
+window.addEventListener('popstate', () => {
+  // The address has already changed; put it back if the editor has unsaved work to keep.
+  if (!mayLeave()) { history.pushState(null, '', currentUrl); return; }
+  route();
+});
 
 document.addEventListener('keydown', (e) => {
   if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;
@@ -77,6 +122,8 @@ document.addEventListener('keydown', (e) => {
 
 async function route() {
   if (cleanup) { try { cleanup(); } catch { /* ignore */ } cleanup = null; }
+  leaveGuard = null;
+  currentUrl = location.pathname + location.search;
   document.body.classList.remove('viewing');
   markCurrent();
   const p = decodeURIComponent(location.pathname);
@@ -85,12 +132,12 @@ async function route() {
     if (p === '/') await viewHome();
     else if (p === '/browse' || p === '/browse/') await viewFolder('');
     else if (p.startsWith('/browse/')) await viewFolder(p.slice(8));
-    else if (p.startsWith('/view/')) await viewItem(p.slice(6));
+    else if (p.startsWith('/view/')) await viewItem(p.slice(6), q);
     else if (p === '/apps') await viewApps();
     else if (p === '/search') await viewSearch(q.get('q') || '');
     else if (p === '/admin' || p.startsWith('/admin/')) {
       const { renderAdmin } = await import('./admin.js');
-      cleanup = await renderAdmin(main, p.slice(7), q, { refreshSite, navigate, state });
+      cleanup = await renderAdmin(main, p.slice(7), q, { refreshSite, navigate, state, applyLook, previewHoliday, setLeaveGuard });
     } else viewNotFound();
   } catch (err) {
     if (err.status === 404) viewNotFound();
@@ -144,15 +191,43 @@ function fixAppStatusForLayout(grid) {
   return () => mq.removeEventListener('change', apply);
 }
 
-function appsGrid(apps) {
-  if (!apps.length) {
+function groupOpen(g) {
+  let saved = null;
+  try { saved = localStorage.getItem(`hb-group:${g.id}`); } catch { /* ignore */ }
+  return saved ? saved === 'open' : !g.collapsed;
+}
+
+function appGroup(g, apps) {
+  const down = apps.filter((a) => a.status && !a.status.up).length;
+  const details = h('details', { class: 'app-group', open: groupOpen(g) },
+    h('summary', {},
+      icon('chevron', 16),
+      h('span', { class: 'group-name' }, g.name),
+      h('span', { class: 'group-count' }, String(apps.length)),
+      down ? h('span', { class: 'status down group-down' }, `${down} offline`) : null),
+    apps.length ? h('div', { class: 'grid-apps' }, apps.map(appCard))
+      : h('div', { class: 'empty' }, 'No apps in this group yet. Pick it when editing an app.'));
+  // Remember a person's own open/closed choice on this device. (Listening for clicks rather than
+  // 'toggle' means the initial state never gets saved, so changing the default still applies.)
+  details.querySelector('summary').addEventListener('click', () => {
+    try { localStorage.setItem(`hb-group:${g.id}`, details.open ? 'closed' : 'open'); } catch { /* ignore */ }
+  });
+  return details;
+}
+
+/** Ungrouped apps first, then each group as a collapsible section. */
+function appsBlock({ groups = [], apps }) {
+  if (!apps.length && !groups.length) {
     return h('div', { class: 'empty' }, state.site?.admin ? 'No apps yet. Add one in Admin › Apps.' : 'No apps yet.');
   }
-  const grid = h('div', { class: 'grid-apps' }, apps.map(appCard));
-  const off = fixAppStatusForLayout(grid);
+  const loose = apps.filter((a) => !a.group);
+  const block = h('div', { class: 'apps-block' },
+    loose.length ? h('div', { class: 'grid-apps' }, loose.map(appCard)) : null,
+    groups.map((g) => appGroup(g, apps.filter((a) => a.group === g.id))));
+  const off = fixAppStatusForLayout(block);
   const prev = cleanup;
   cleanup = () => { off(); if (prev) prev(); };
-  return grid;
+  return block;
 }
 
 function folderCard(f) {
@@ -163,8 +238,8 @@ function folderCard(f) {
 }
 
 function itemCard(it) {
-  return h('a', { class: 'card folder-card', href: `/view/${encodePath(it.path)}` },
-    icon(it.type === 'markdown' ? 'page' : 'code', 22),
+  return h('a', { class: `card folder-card${it.iconUrl ? ' has-icon' : ''}`, href: `/view/${encodePath(it.path)}` },
+    itemIcon(it, it.iconUrl ? 40 : 22),
     h('div', { class: 'name' }, it.title, it.hidden ? ' (hidden)' : ''),
     it.description ? h('div', { class: 'desc' }, it.description) : null);
 }
@@ -172,7 +247,7 @@ function itemCard(it) {
 function itemRow(it, crumbs) {
   const where = (crumbs || it.breadcrumbs || []).map((c) => c.title).join(' › ') || 'Library';
   return h('a', { class: 'list-row', href: `/view/${encodePath(it.path)}` },
-    h('span', { class: 'tile' }, icon(it.type === 'markdown' ? 'page' : 'code', 18)),
+    h('span', { class: `tile${it.iconUrl ? ' has-img' : ''}` }, itemIcon(it, it.iconUrl ? 36 : 18)),
     h('span', { class: 'grow' }, h('div', { class: 't' }, it.title), h('div', { class: 's' }, where)));
 }
 
@@ -206,7 +281,7 @@ function resultRow(r) {
       h('span', { class: 'badge' }, 'Folder'));
   }
   return h('a', { class: 'list-row', href: `/view/${encodePath(r.path)}` },
-    h('span', { class: 'tile' }, icon(r.type === 'markdown' ? 'page' : 'code', 18)),
+    h('span', { class: `tile${r.iconUrl ? ' has-img' : ''}` }, itemIcon(r, r.iconUrl ? 36 : 18)),
     h('span', { class: 'grow' },
       h('div', { class: 't' }, r.title),
       h('div', { class: 's' }, where),
@@ -251,7 +326,7 @@ async function viewHome() {
   sections.append(
     h('section', { class: 'section' },
       h('div', { class: 'section-head' }, h('h2', { class: 'section-title' }, 'Apps')),
-      appsGrid(data.apps)),
+      appsBlock(data)),
     h('div', { class: 'split section' },
       h('section', { class: 'main-col' },
         h('div', { class: 'section-head' },
@@ -267,7 +342,8 @@ async function viewHome() {
   main.replaceChildren(h('div', { class: 'wrap' },
     h('section', { class: 'hero' },
       h('h1', {}, greeting()),
-      h('p', {}, new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })),
+      h('p', {}, new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' }),
+        state.look?.greeting ? h('span', { class: 'greeting' }, state.look.greeting) : null),
       box.el),
     results,
     sections));
@@ -280,22 +356,28 @@ async function viewFolder(path) {
   const isRoot = !node.path;
   const crumbs = isRoot ? null : breadcrumbs(node.breadcrumbs.slice(0, -1));
   const children = [...node.folders.map(folderCard), ...node.items.map(itemCard)];
+  const admin = !!state.site?.admin;
+  const tool = (ico, label, fn) => h('button', { class: 'btn btn-sm', type: 'button', onclick: () => editTools().then((m) => m[fn](node, editCtx())) }, icon(ico, 16), label);
   main.replaceChildren(h('div', { class: 'wrap page' },
     crumbs,
-    h('div', { class: 'section-head', style: { alignItems: 'center' } },
-      h('h1', { class: 'page-title' }, isRoot ? 'Library' : node.title),
-      state.site?.admin ? h('a', { class: 'btn btn-sm', href: `/admin/library?path=${encodeURIComponent(node.path)}` }, icon('edit', 16), 'Edit') : null),
+    h('h1', { class: 'page-title' }, isRoot ? 'Library' : node.title),
     node.description ? h('p', { class: 'page-desc' }, node.description) : null,
+    admin ? h('div', { class: 'btn-row admin-actions' },
+      tool('newpage', 'New page', 'newPageDialog'),
+      tool('upload', 'Add artifact', 'newArtifactDialog'),
+      tool('newfolder', 'New folder', 'newFolderDialog'),
+      h('a', { class: 'btn btn-sm', href: `/admin/library?path=${encodeURIComponent(node.path)}` }, icon('settings', 16), isRoot ? 'Arrange' : 'Folder settings')) : null,
     h('div', { class: 'section' },
-      children.length ? h('div', { class: 'grid-folders' }, children) : h('div', { class: 'empty' }, 'This folder is empty.'))));
+      children.length ? h('div', { class: 'grid-folders' }, children)
+        : h('div', { class: 'empty' }, admin ? 'This folder is empty. Add a page, an artifact or a folder above.' : 'This folder is empty.'))));
   if (!isRoot) document.title = `${node.title} · ${state.site?.siteName || 'Homebase'}`;
 }
 
 async function viewApps() {
-  const apps = await api('/api/apps');
+  const data = await api('/api/apps');
   main.replaceChildren(h('div', { class: 'wrap page' },
     h('h1', { class: 'page-title' }, 'Apps'),
-    h('div', { class: 'section' }, appsGrid(apps))));
+    h('div', { class: 'section' }, appsBlock(data))));
 }
 
 async function viewSearch(q) {
@@ -315,9 +397,14 @@ function loadArtifactStore(id) {
   try { return JSON.parse(localStorage.getItem(`hb-art:${id}`) || '{}') || {}; } catch { return {}; }
 }
 
-async function viewItem(path) {
+async function viewItem(path, q) {
   const it = await api(`/api/node?path=${encodeURIComponent(path)}`);
   if (it.kind === 'folder') return navigate(`/browse/${encodePath(it.path)}`, { replace: true });
+  if (q.get('edit') === '1' && it.type === 'markdown' && state.site?.admin) {
+    const { renderPageEditor } = await editTools();
+    cleanup = renderPageEditor(main, it, editCtx());
+    return;
+  }
   document.body.classList.add('viewing');
   document.title = `${it.title} · ${state.site?.siteName || 'Homebase'}`;
   const parent = it.breadcrumbs.slice(0, -1);
@@ -365,7 +452,13 @@ async function viewItem(path) {
   const bar = h('div', { class: 'viewer-bar' },
     h('a', { class: 'icon-btn', href: backHref, 'aria-label': 'Back to folder' }, icon('back')),
     h('div', { class: 'crumbs' }, breadcrumbs(parent), h('h1', {}, it.title)),
-    state.site?.admin ? h('a', { class: 'icon-btn', href: `/admin/library?item=${encodeURIComponent(it.id)}`, 'aria-label': 'Edit' }, icon('edit')) : null,
+    state.site?.admin && it.type === 'markdown'
+      ? h('a', { class: 'btn btn-sm btn-primary', href: `/view/${encodePath(it.path)}?edit=1` }, icon('edit', 16), 'Edit') : null,
+    state.site?.admin ? h('a', {
+      class: 'icon-btn', href: `/admin/library?item=${encodeURIComponent(it.id)}`,
+      'aria-label': it.type === 'markdown' ? 'Details, icon and versions' : 'Edit details, icon and versions',
+      title: 'Details, icon and versions',
+    }, icon('settings')) : null,
     h('a', { class: 'icon-btn', href: srcFor(), target: '_blank', rel: 'noopener', 'aria-label': 'Open in a new tab' }, icon('external')),
     document.fullscreenEnabled ? h('button', {
       class: 'icon-btn', type: 'button', 'aria-label': 'Full screen',
