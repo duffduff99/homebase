@@ -17,7 +17,19 @@ For a zip:
 - Use **relative** paths: `images/cat.png` or `./app.js`. Paths starting with `/` (like `/images/cat.png`) point at Homebase itself and won't find your files.
 - Links between your own pages work: `<a href="page2.html">`.
 
-You can also write a **page** in Markdown directly in Admin. That's the quickest way to add notes, how-tos and reference info.
+You can also write a **page** in Markdown: open a folder in the Library while signed in and click
+**New page**. That's the quickest way to add notes, how-tos and reference info. To change a page later,
+open it and click **Edit**.
+
+## Icons
+
+Each artifact can have its own icon, shown on its card, in search and in "Recently added". Upload one
+when you add the artifact or later in Admin › Library. Square images work best (PNG, SVG, WebP, JPG,
+GIF or ICO, up to 2 MB).
+
+If your zip has one of these files at the top level, Homebase uses it as the icon automatically
+(only when the artifact doesn't have an icon yet): `icon.svg`, `icon.png`, `icon.webp`, `icon.jpg`,
+`apple-touch-icon.png`, `favicon.svg`, `favicon.png` or `favicon.ico`.
 
 ## How artifacts run
 
@@ -119,4 +131,6 @@ You don't have to use it. Plain `localStorage` already works.
 ## Versions
 
 Uploading a new file over an artifact keeps the old one. Homebase keeps the last 5 versions, and
-you can restore any of them from the artifact's page in Admin › Library.
+you can restore any of them from the artifact's page in Admin › Library. For Markdown pages, saves
+less than 10 minutes apart count as one version, so saving often while you write doesn't push older
+versions out.

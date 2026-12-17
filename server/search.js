@@ -73,7 +73,7 @@ export function search({ store, apps, admin, q, limit = 40 }) {
     } else {
       const bodyHit = ts.some((t) => !title.includes(t) && !desc.includes(t));
       results.push({
-        kind: 'item', id: node.meta.id, type: node.meta.type, ...base,
+        kind: 'item', id: node.meta.id, type: node.meta.type, iconUrl: store.iconUrl(node), ...base,
         description: node.meta.description || '',
         snippet: bodyHit ? snippet(node.text, ts) : '',
       });

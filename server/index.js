@@ -4,11 +4,14 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { Zip, ZipPassThrough } from 'fflate';
-import { Store, HttpError } from './store.js';
+import { Store, HttpError, ICON_TYPES, ICON_FILE_RE } from './store.js';
+import { HOLIDAYS } from '../public/js/looks.js';
 import { createAuth, hashPassword, verifyPassword } from './auth.js';
 import { createHealth } from './health.js';
 import { search } from './search.js';
 import { renderMarkdownPage, renderMarkdownFragment } from './markdown.js';
+
+const HEX_RE = /^#[0-9a-f]{6}$/i;
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -57,7 +60,7 @@ export async function createApp(opts = {}) {
   app.use((req, res, next) => {
     res.set('X-Content-Type-Options', 'nosniff');
     res.set('Referrer-Policy', 'same-origin');
-    if (!req.path.startsWith('/raw/') && !req.path.startsWith('/icons/')) {
+    if (!/^\/(raw|icons|item-icons)\//.test(req.path)) {
       res.set('Content-Security-Policy', MAIN_CSP);
       res.set('X-Frame-Options', 'SAMEORIGIN');
     }
@@ -78,16 +81,27 @@ export async function createApp(opts = {}) {
       admin,
       adminEnabled: !!s.passwordHash,
       version: VERSION,
+      theme: publicTheme(s.theme),
       nav: store.root.folders.filter((f) => store.visible(f, false)).map((f) => ({ title: f.meta.title, path: f.path })),
     });
   }));
 
+  function publicTheme(t = {}) {
+    return {
+      accent: HEX_RE.test(t.accent || '') ? t.accent : null,
+      tint: !!t.tint,
+      holidays: t.holidays !== false,
+      off: Array.isArray(t.off) ? t.off.filter((k) => HOLIDAYS.some((hd) => hd.key === k)) : [],
+    };
+  }
+
   async function appsFor(admin) {
+    const groupIds = new Set((await store.getGroups()).map((g) => g.id));
     return (await store.getApps()).filter((a) => admin || !a.hidden).map((a) => {
       const st = health.get(a.id);
       const pub = {
         id: a.id, name: a.name, url: a.url, description: a.description || '', icon: a.icon || null,
-        newTab: !!a.newTab, hidden: !!a.hidden,
+        newTab: !!a.newTab, hidden: !!a.hidden, group: groupIds.has(a.group) ? a.group : null,
         status: a.check === false ? null : st ? { up: st.up, ms: st.ms ?? null, checkedAt: st.checkedAt } : null,
       };
       if (admin) Object.assign(pub, { checkUrl: a.checkUrl || '', check: a.check !== false, insecureTLS: !!a.insecureTLS });
@@ -95,12 +109,22 @@ export async function createApp(opts = {}) {
     });
   }
 
-  app.get('/api/apps', wrap(async (req, res) => res.json(await appsFor(await auth.isAdmin(req)))));
+  /** Apps plus the groups they sit in. Visitors don't see groups whose apps are all hidden. */
+  async function appsPayload(admin) {
+    const apps = await appsFor(admin);
+    const used = new Set(apps.map((a) => a.group));
+    const groups = (await store.getGroups())
+      .filter((g) => admin || used.has(g.id))
+      .map((g) => ({ id: g.id, name: g.name, collapsed: !!g.collapsed }));
+    return { groups, apps };
+  }
+
+  app.get('/api/apps', wrap(async (req, res) => res.json(await appsPayload(await auth.isAdmin(req)))));
 
   app.get('/api/home', wrap(async (req, res) => {
     const admin = await auth.isAdmin(req);
     const root = store.node('', admin);
-    res.json({ apps: await appsFor(admin), folders: root.folders, items: root.items, recent: store.recent(8, admin) });
+    res.json({ ...(await appsPayload(admin)), folders: root.folders, items: root.items, recent: store.recent(8, admin) });
   }));
 
   app.get('/api/node', wrap(async (req, res) => res.json(store.node(req.query.path || '', await auth.isAdmin(req)))));
@@ -170,6 +194,14 @@ export async function createApp(opts = {}) {
     res.sendFile(path.join(store.iconsDir, req.params.file), (err) => { if (err && !res.headersSent) res.sendStatus(404); });
   }));
 
+  app.get('/item-icons/:id/:file', (req, res) => {
+    const abs = store.itemIconPath(req.params.id, req.params.file);
+    if (!abs) return res.sendStatus(404);
+    res.set('Content-Security-Policy', "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:");
+    res.set('Cache-Control', 'public, max-age=86400');
+    res.sendFile(abs, (err) => { if (err && !res.headersSent) res.sendStatus(404); });
+  });
+
   // ---------- auth ----------
   app.post('/api/login', auth.sameOriginOnly, json, wrap(async (req, res) => {
     if (!auth.rateLimit(req)) return res.status(429).json({ error: 'Too many attempts. Wait a few minutes.' });
@@ -197,6 +229,9 @@ export async function createApp(opts = {}) {
     if (input.description !== undefined) a.description = String(input.description).trim();
     if (input.checkUrl !== undefined) a.checkUrl = String(input.checkUrl).trim();
     for (const k of ['newTab', 'hidden', 'insecureTLS', 'check']) if (input[k] !== undefined) a[k] = !!input[k];
+    if (input.group !== undefined) {
+      if (input.group) a.group = String(input.group); else delete a.group;
+    }
     if (input.icon && input.icon.type === 'monogram') {
       a.icon = {
         type: 'monogram',
@@ -217,6 +252,7 @@ export async function createApp(opts = {}) {
   admin.post('/apps', json, wrap(async (req, res) => {
     const apps = await store.getApps();
     const appRec = cleanApp(req.body, { id: crypto.randomBytes(6).toString('base64url'), check: true });
+    await checkGroup(appRec.group);
     appRec.icon ||= { type: 'monogram', text: appRec.name.slice(0, 2), color: '#5ab0ff' };
     apps.push(appRec);
     await store.saveApps(apps);
@@ -229,6 +265,7 @@ export async function createApp(opts = {}) {
     const i = apps.findIndex((a) => a.id === req.params.id);
     if (i < 0) throw new HttpError(404, 'App not found.');
     apps[i] = cleanApp(req.body, apps[i]);
+    await checkGroup(apps[i].group);
     await store.saveApps(apps);
     health.refresh();
     res.json(apps[i]);
@@ -252,16 +289,72 @@ export async function createApp(opts = {}) {
     res.json({ ok: true });
   }));
 
-  const ICON_TYPES = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif', 'image/svg+xml': 'svg', 'image/x-icon': 'ico', 'image/vnd.microsoft.icon': 'ico' };
-  admin.put('/apps/:id/icon', express.raw({ type: () => true, limit: 2 * 1024 * 1024 }), wrap(async (req, res) => {
+  async function checkGroup(id) {
+    if (id && !(await store.getGroups()).some((g) => g.id === id)) throw new HttpError(400, 'That group no longer exists.');
+  }
+
+  // App groups
+  function cleanGroup(input, existing = {}) {
+    const g = { ...existing };
+    if (input.name !== undefined) g.name = String(input.name).trim().slice(0, 60);
+    if (input.collapsed !== undefined) g.collapsed = !!input.collapsed;
+    if (!g.name) throw new HttpError(400, 'A group name is required.');
+    return g;
+  }
+
+  admin.post('/app-groups', json, wrap(async (req, res) => {
+    const groups = await store.getGroups();
+    const g = cleanGroup(req.body || {}, { id: crypto.randomBytes(6).toString('base64url'), collapsed: false });
+    groups.push(g);
+    await store.saveGroups(groups);
+    res.json(g);
+  }));
+
+  admin.put('/app-groups/:id', json, wrap(async (req, res) => {
+    const groups = await store.getGroups();
+    const i = groups.findIndex((g) => g.id === req.params.id);
+    if (i < 0) throw new HttpError(404, 'Group not found.');
+    groups[i] = cleanGroup(req.body || {}, groups[i]);
+    await store.saveGroups(groups);
+    res.json(groups[i]);
+  }));
+
+  // Deleting a group keeps its apps; they move out to the ungrouped list.
+  admin.delete('/app-groups/:id', wrap(async (req, res) => {
+    const groups = await store.getGroups();
+    if (!groups.some((g) => g.id === req.params.id)) throw new HttpError(404, 'Group not found.');
+    const apps = await store.getApps();
+    for (const a of apps) if (a.group === req.params.id) delete a.group;
+    await store.saveApps(apps);
+    await store.saveGroups(groups.filter((g) => g.id !== req.params.id));
+    res.json({ ok: true });
+  }));
+
+  admin.post('/app-groups-order', json, wrap(async (req, res) => {
+    const groups = await store.getGroups();
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    const rank = new Map(ids.map((id, i) => [id, i]));
+    groups.sort((a, b) => (rank.get(a.id) ?? 1e9) - (rank.get(b.id) ?? 1e9));
+    await store.saveGroups(groups);
+    res.json({ ok: true });
+  }));
+
+  const iconBody = express.raw({ type: () => true, limit: 2 * 1024 * 1024 });
+  function iconExt(req) {
     const ext = ICON_TYPES[String(req.headers['content-type']).split(';')[0]];
     if (!ext) throw new HttpError(400, 'Icons must be PNG, JPG, WebP, GIF, SVG or ICO.');
+    if (!Buffer.isBuffer(req.body) || !req.body.length) throw new HttpError(400, 'No file received.');
+    return ext;
+  }
+
+  admin.put('/apps/:id/icon', iconBody, wrap(async (req, res) => {
+    const ext = iconExt(req);
     const apps = await store.getApps();
     const appRec = apps.find((a) => a.id === req.params.id);
     if (!appRec) throw new HttpError(404, 'App not found.');
     const file = `${appRec.id}-${crypto.randomBytes(4).toString('hex')}.${ext}`;
     await fs.writeFile(path.join(store.iconsDir, file), req.body);
-    if (appRec.icon?.type === 'image') await fs.rm(path.join(store.iconsDir, appRec.icon.file), { force: true });
+    if (appRec.icon?.type === 'image' && ICON_FILE_RE.test(appRec.icon.file)) await fs.rm(path.join(store.iconsDir, appRec.icon.file), { force: true });
     appRec.icon = { type: 'image', file };
     await store.saveApps(apps);
     res.json(appRec);
@@ -289,6 +382,16 @@ export async function createApp(opts = {}) {
     if (!Buffer.isBuffer(req.body) || !req.body.length) throw new HttpError(400, 'No file received.');
     res.json(await store.setUpload(req.params.id, req.body, String(req.query.filename || '')));
   }));
+  admin.put('/items/:id/icon', iconBody, wrap(async (req, res) => {
+    res.json(await store.setItemIcon(req.params.id, req.body, iconExt(req)));
+  }));
+  admin.delete('/items/:id/icon', wrap(async (req, res) => res.json(await store.removeItemIcon(req.params.id))));
+  // Renders Markdown for the editor's live preview. The browser shows the result in a sandboxed
+  // frame with scripts off, so raw HTML in the Markdown can't do anything there.
+  admin.post('/markdown-preview', json, wrap(async (req, res) => {
+    const theme = req.body?.theme === 'light' ? 'light' : 'dark';
+    res.json({ html: renderMarkdownPage(String(req.body?.title || ''), String(req.body?.markdown ?? ''), theme) });
+  }));
   admin.get('/items/:id/markdown', wrap(async (req, res) => res.json({ markdown: await store.getMarkdown(req.params.id) })));
   admin.put('/items/:id/markdown', json, wrap(async (req, res) => {
     res.json(await store.setMarkdown(req.params.id, String(req.body?.markdown ?? '')));
@@ -313,10 +416,18 @@ export async function createApp(opts = {}) {
 
   // Settings
   admin.put('/settings', json, wrap(async (req, res) => {
-    const siteName = String(req.body?.siteName || '').trim().slice(0, 60);
-    if (!siteName) throw new HttpError(400, 'A site name is required.');
-    await store.updateSettings({ siteName });
-    res.json({ ok: true });
+    const patch = {};
+    if (req.body?.siteName !== undefined) {
+      patch.siteName = String(req.body.siteName || '').trim().slice(0, 60);
+      if (!patch.siteName) throw new HttpError(400, 'A site name is required.');
+    }
+    if (req.body?.theme !== undefined) {
+      const t = req.body.theme || {};
+      if (t.accent && !HEX_RE.test(t.accent)) throw new HttpError(400, 'Colors must look like #1a2b3c.');
+      patch.theme = publicTheme(t);
+    }
+    await store.updateSettings(patch);
+    res.json({ ok: true, theme: publicTheme((await store.getSettings()).theme) });
   }));
 
   admin.put('/password', json, wrap(async (req, res) => {

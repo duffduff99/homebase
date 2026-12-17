@@ -3,12 +3,14 @@
 // Layout under DATA_DIR:
 //   settings.json            site name, admin password hash, session secret
 //   apps.json                application links
+//   app-groups.json          collapsible groups for the app links
 //   icons/                   uploaded app icons
 //   library/                 the folder tree; navigation mirrors directories
 //     <slug>/_folder.json    a folder
 //     <slug>/_item.json      an artifact or page
 //     <slug>/content/        the artifact's files (or page.md)
 //     <slug>/versions/       previous versions of content/
+//     <slug>/icon-<id>.<ext> the item's card icon (optional)
 //
 // Everything is plain files so a backup, ZIP export or `git add` just works.
 
@@ -21,8 +23,20 @@ const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const FOLDER_META = '_folder.json';
 const ITEM_META = '_item.json';
 const KEEP_VERSIONS = 5;
+// Page saves this close together update the current version instead of adding one, so saving
+// often while writing doesn't push older versions out.
+const PAGE_VERSION_GAP_MS = 10 * 60 * 1000;
 const MAX_TEXT_PER_ITEM = 200_000;
 const MAX_ZIP_FILES = 5000;
+
+// Image types accepted for app and item icons.
+export const ICON_TYPES = {
+  'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
+  'image/svg+xml': 'svg', 'image/x-icon': 'ico', 'image/vnd.microsoft.icon': 'ico',
+};
+export const ICON_FILE_RE = /^[a-zA-Z0-9_-]+\.(png|jpe?g|webp|gif|svg|ico)$/;
+// Files at the top of an uploaded zip that become the item's icon if it has none yet.
+const AUTO_ICON_NAMES = ['icon.svg', 'icon.png', 'icon.webp', 'icon.jpg', 'apple-touch-icon.png', 'favicon.svg', 'favicon.png', 'favicon.ico'];
 
 export class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -145,6 +159,7 @@ export class Store {
     this.libDir = path.join(this.dataDir, 'library');
     this.iconsDir = path.join(this.dataDir, 'icons');
     this.appsFile = path.join(this.dataDir, 'apps.json');
+    this.groupsFile = path.join(this.dataDir, 'app-groups.json');
     this.settingsFile = path.join(this.dataDir, 'settings.json');
     this.maxUploadBytes = maxUploadBytes;
     this.lock = makeLock();
@@ -182,6 +197,12 @@ export class Store {
 
   async saveApps(apps) {
     return this.lock(async () => { await writeJson(this.appsFile, apps); this.emit(); return apps; });
+  }
+
+  async getGroups() { return readJson(this.groupsFile, []); }
+
+  async saveGroups(groups) {
+    return this.lock(async () => { await writeJson(this.groupsFile, groups); return groups; });
   }
 
   // ---------- indexing ----------
@@ -256,8 +277,13 @@ export class Store {
     return {
       kind: 'item', id: m.id, slug: item.slug, path: item.path, title: m.title, description: m.description || '',
       type: m.type, entry: m.entry, hidden: !!m.hidden, createdAt: m.createdAt, updatedAt: m.updatedAt,
-      hasContent: !!m.entry,
+      hasContent: !!m.entry, iconUrl: this.iconUrl(item),
     };
+  }
+
+  iconUrl(item) {
+    const file = item.meta.icon?.file;
+    return file ? `/item-icons/${encodeURIComponent(item.meta.id)}/${encodeURIComponent(file)}` : null;
   }
 
   publicFolder(folder) {
@@ -468,10 +494,21 @@ export class Store {
     });
   }
 
-  async snapshot(item) {
+  /** When the most recent earlier version was saved (ms), or 0. */
+  async lastVersionTime(item) {
+    const versionsDir = path.join(item.dir, 'versions');
+    let names = [];
+    try { names = (await fs.readdir(versionsDir)).filter((n) => n.endsWith('.json')).sort(); } catch { return 0; }
+    if (!names.length) return 0;
+    const meta = await readJson(path.join(versionsDir, names[names.length - 1]), {});
+    return Date.parse(meta.savedAt) || 0;
+  }
+
+  async snapshot(item, { minGapMs = 0 } = {}) {
     const contentDir = path.join(item.dir, 'content');
     const versionsDir = path.join(item.dir, 'versions');
     if (!item.meta.entry || !(await exists(contentDir))) return;
+    if (minGapMs && Date.now() - (await this.lastVersionTime(item)) < minGapMs) return;
     await fs.mkdir(versionsDir, { recursive: true });
     const name = new Date().toISOString().replace(/[:.]/g, '-');
     await fs.rename(contentDir, path.join(versionsDir, name));
@@ -485,9 +522,9 @@ export class Store {
     }
   }
 
-  async writeContent(item, files, entry) {
-    await this.snapshot(item);
+  async writeContent(item, files, entry, { minGapMs = 0 } = {}) {
     const contentDir = path.join(item.dir, 'content');
+    await this.snapshot(item, { minGapMs });
     await fs.rm(contentDir, { recursive: true, force: true });
     await fs.mkdir(contentDir, { recursive: true });
     for (const f of files) {
@@ -506,9 +543,51 @@ export class Store {
       if (item.meta.type !== 'html') throw new HttpError(400, 'Only HTML artifacts take uploads.');
       const { files, entry } = unpackUpload(buffer, filename, this.maxUploadBytes * 4);
       await this.writeContent(item, files, entry);
+      if (!item.meta.icon) {
+        const found = AUTO_ICON_NAMES.map((n) => files.find((f) => f.name.toLowerCase() === n)).find(Boolean);
+        if (found && found.data.length <= 2 * 1024 * 1024) {
+          await this.writeIcon(item, found.data, path.extname(found.name).slice(1).toLowerCase().replace('jpeg', 'jpg'));
+        }
+      }
       await this.reindex();
       return this.publicItem(this.byId.get(id));
     });
+  }
+
+  /** Store `data` as the item's icon, replacing any earlier one. Caller holds the lock. */
+  async writeIcon(item, data, ext) {
+    const file = `icon-${crypto.randomBytes(4).toString('hex')}.${ext}`;
+    await fs.writeFile(path.join(item.dir, file), data);
+    const meta = await readJson(path.join(item.dir, ITEM_META), item.meta);
+    const old = meta.icon?.file;
+    await writeJson(path.join(item.dir, ITEM_META), { ...meta, icon: { file } });
+    if (old && ICON_FILE_RE.test(old)) await fs.rm(path.join(item.dir, old), { force: true });
+  }
+
+  async setItemIcon(id, data, ext) {
+    return this.lock(async () => {
+      await this.writeIcon(this.getItemById(id), data, ext);
+      await this.reindex();
+      return this.publicItem(this.byId.get(id));
+    });
+  }
+
+  async removeItemIcon(id) {
+    return this.lock(async () => {
+      const item = this.getItemById(id);
+      const { icon, ...meta } = item.meta;
+      await writeJson(path.join(item.dir, ITEM_META), meta);
+      if (icon?.file && ICON_FILE_RE.test(icon.file)) await fs.rm(path.join(item.dir, icon.file), { force: true });
+      await this.reindex();
+      return this.publicItem(this.byId.get(id));
+    });
+  }
+
+  /** Absolute path of an item's icon file, or null. */
+  itemIconPath(id, file) {
+    const item = this.byId.get(id);
+    if (!item || !item.meta.icon?.file || item.meta.icon.file !== file || !ICON_FILE_RE.test(file)) return null;
+    return path.join(item.dir, file);
   }
 
   async getMarkdown(id) {
@@ -521,7 +600,7 @@ export class Store {
     return this.lock(async () => {
       const item = this.getItemById(id);
       if (item.meta.type !== 'markdown') throw new HttpError(400, 'Not a page.');
-      await this.writeContent(item, [{ name: 'page.md', data: Buffer.from(String(markdown)) }], 'page.md');
+      await this.writeContent(item, [{ name: 'page.md', data: Buffer.from(String(markdown)) }], 'page.md', { minGapMs: PAGE_VERSION_GAP_MS });
       await this.reindex();
       return this.publicItem(this.byId.get(id));
     });
