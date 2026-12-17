@@ -15,8 +15,9 @@ services:
     volumes:
       - homebase-data:/data
     ports:
+      # Host port first (set HOMEBASE_PORT to change it), container port second.
       # Remove this if Nginx reaches the container over a shared Docker network instead.
-      - "3000:3000"
+      - "${HOMEBASE_PORT:-3000}:3000"
     read_only: true
     tmpfs:
       - /tmp
