@@ -27,7 +27,7 @@ cp .env.example .env        # then edit HOMEBASE_ADMIN_PASSWORD
 docker compose up -d --build
 ```
 
-Homebase listens on port 3000. Put it behind your HTTPS reverse proxy (see below), open it, and click the
+Homebase listens on port 3000 of the Docker host; set `HOMEBASE_PORT` in `.env` to use another port. Put it behind your HTTPS reverse proxy (see below), open it, and click the
 lock icon to sign in.
 
 `ADMIN_PASSWORD` is only used on the first start. After that, change the password in Admin › Settings.
@@ -58,7 +58,8 @@ Installing as an app (PWA) also requires HTTPS with a certificate your devices t
 | --- | --- | --- |
 | `ADMIN_PASSWORD` | *(none)* | Sets the admin password on first start. Without it, editing is off. |
 | `RESET_ADMIN_PASSWORD` | `false` | `true` overwrites the stored password with `ADMIN_PASSWORD` on start. |
-| `PORT` | `3000` | Port inside the container. |
+| `HOMEBASE_PORT` | `3000` | Port on the Docker host. Read by `docker-compose.yml`, not by Homebase. |
+| `PORT` | `3000` | Port inside the container. Leave it alone; change `HOMEBASE_PORT` instead. |
 | `DATA_DIR` | `/data` | Where everything is stored. |
 | `MAX_UPLOAD_MB` | `100` | Largest upload. A zip may unpack to 4× this. |
 | `COOKIE_SECURE` | `true` | Set `false` only when browsing over plain HTTP. |
